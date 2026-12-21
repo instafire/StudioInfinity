@@ -400,11 +400,14 @@ function generateHTMLTemplate(title, themeColor, clips, logicBlocks, sequence, v
     </div>
 
     <script>
-        // Inject Base64 data from the build process
-        const CLIPS = JSON.parse(atob('${clipsB64}')); 
-        const BLOCKS = JSON.parse(atob('${blocksB64}')); 
-        const PLAYLIST = JSON.parse(atob('${playlistB64}')); 
-        const INIT_STATE = JSON.parse(atob('${stateB64}'));
+        // Inject Base64 data from the build process.
+        // Decode as UTF-8: atob() alone yields Latin-1, which mojibakes
+        // non-ASCII clip names / choice labels in every published export.
+        const decodeB64Json = (b64) => JSON.parse(new TextDecoder('utf-8').decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
+        const CLIPS = decodeB64Json('${clipsB64}');
+        const BLOCKS = decodeB64Json('${blocksB64}');
+        const PLAYLIST = decodeB64Json('${playlistB64}');
+        const INIT_STATE = decodeB64Json('${stateB64}');
 
         const { createApp } = Vue;
         
