@@ -149,8 +149,12 @@ module.exports = (upload, publicDir) => {
         try { 
             const audioDir = path.join(publicDir, 'audio');
             if (!await fs.pathExists(audioDir)) return res.json([]);
-            const files = await fs.readdir(audioDir); 
-            res.json(files.map(f => ({ name: f, path: `/audio/${f}` }))); 
+            const entries = await fs.readdir(audioDir, { withFileTypes: true });
+            const files = entries
+                .filter(entry => entry.isFile() && classifyUpload(entry.name) === 'audio')
+                .map(entry => entry.name)
+                .sort();
+            res.json(files.map(f => ({ name: f, path: `/audio/${encodeURIComponent(f)}` })));
         } catch(e) { res.json([]); } 
     });
 
