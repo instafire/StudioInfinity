@@ -128,38 +128,7 @@ async function publishProject(projectId, title, sequence, publicDir) {
         }
     });
 
-    // 3. Prepare and copy files only after every required video asset passes validation.
-    await fs.emptyDir(exportPath);
-    await fs.ensureDir(path.join(exportPath, 'clips'));
-    await fs.ensureDir(path.join(exportPath, 'audio'));
-
-    for (const clip of clips) {
-        const sources = assetSources.get(clip.unique_id);
-        // Copy Video
-        const filename = path.basename(sources.videoSource);
-        await fs.copy(sources.videoSource, path.join(exportPath, 'clips', filename));
-        clip.filepath = `clips/${filename}`;
-        
-        // Copy Thumbnail
-        if (sources.thumbnailSource) {
-            const thumbName = path.basename(sources.thumbnailSource);
-            await fs.copy(sources.thumbnailSource, path.join(exportPath, 'clips', thumbName));
-            clip.thumbnail = `clips/${thumbName}`;
-        } else {
-            clip.thumbnail = '';
-        }
-
-        // Copy Audio
-        if (sources.audioSource) {
-            const audName = path.basename(sources.audioSource);
-            await fs.copy(sources.audioSource, path.join(exportPath, 'audio', audName));
-            clip.bg_music = `audio/${audName}`;
-        } else {
-            clip.bg_music = '';
-        }
-    }
-
-    // 4. Build Logic Blocks
+    // 3. Build Logic Blocks
     const logicBlocks = Object.create(null);
     edges.forEach(e => {
         if (!e.to_id) return;
@@ -182,9 +151,83 @@ async function publishProject(projectId, title, sequence, publicDir) {
         });
     });
 
-    // 5. Generate HTML
-    const htmlContent = generateHTMLTemplate(safeTitle, themeColor, clips, logicBlocks, sequence, exportVariables, normalizedProjectId);
-    await fs.writeFile(path.join(exportPath, 'index.html'), htmlContent);
+    // 4. Copy assets into a temp build dir, then swap it into place.
+    // Building beside the export (never inside it) means a mid-copy failure
+    // leaves the last good export untouched instead of an emptied folder.
+    const exportsRoot = path.join(publicDir, 'exports');
+    await fs.ensureDir(exportsRoot);
+    const buildPath = path.join(exportsRoot, `.build-${exportName}-${process.pid}-${Date.now()}`);
+    await fs.ensureDir(path.join(buildPath, 'clips'));
+    await fs.ensureDir(path.join(buildPath, 'audio'));
+
+    // Basenames are not unique across source folders: a FULL clip in
+    // videos/x.mp4 and a cut clip in clips/x.mp4 (or a thumbnail sharing a
+    // video's name) would overwrite each other in one flat clips/ folder.
+    // The first claim on a name keeps it; a later, different source gets the
+    // owning clip's unique_id as a prefix. The same source claimed twice
+    // (e.g. two clips sharing one bg-music file) reuses the first copy.
+    const claimedNames = { clips: new Map(), audio: new Map() };
+    const claimName = (folder, sourcePath, ownerId) => {
+        const claimed = claimedNames[folder];
+        const base = path.basename(sourcePath);
+        if (!claimed.has(base)) { claimed.set(base, sourcePath); return base; }
+        if (claimed.get(base) === sourcePath) return base;
+        const prefixed = `${ownerId}__${base}`;
+        if (!claimed.has(prefixed)) { claimed.set(prefixed, sourcePath); return prefixed; }
+        if (claimed.get(prefixed) === sourcePath) return prefixed;
+        let n = 2;
+        let candidate = `${ownerId}__${n}__${base}`;
+        while (claimed.has(candidate) && claimed.get(candidate) !== sourcePath) {
+            n += 1;
+            candidate = `${ownerId}__${n}__${base}`;
+        }
+        claimed.set(candidate, sourcePath);
+        return candidate;
+    };
+    const copiedAssets = new Set();
+    const copyAsset = async (folder, sourcePath, ownerId) => {
+        const name = claimName(folder, sourcePath, ownerId);
+        const key = `${folder}/${name}`;
+        if (!copiedAssets.has(key)) {
+            await fs.copy(sourcePath, path.join(buildPath, folder, name));
+            copiedAssets.add(key);
+        }
+        return key;
+    };
+
+    try {
+        for (const clip of clips) {
+            const sources = assetSources.get(clip.unique_id);
+            clip.filepath = await copyAsset('clips', sources.videoSource, clip.unique_id);
+            clip.thumbnail = sources.thumbnailSource
+                ? await copyAsset('clips', sources.thumbnailSource, clip.unique_id)
+                : '';
+            clip.bg_music = sources.audioSource
+                ? await copyAsset('audio', sources.audioSource, clip.unique_id)
+                : '';
+        }
+
+        // 5. Generate HTML
+        const htmlContent = generateHTMLTemplate(safeTitle, themeColor, clips, logicBlocks, sequence, exportVariables, normalizedProjectId);
+        await fs.writeFile(path.join(buildPath, 'index.html'), htmlContent);
+    } catch (err) {
+        await fs.remove(buildPath).catch(() => {});
+        throw err;
+    }
+
+    // Swap the finished build into place; if the swap itself fails, put the
+    // previous export back so a publish never leaves a broken export behind.
+    const previousPath = path.join(exportsRoot, `.previous-${exportName}-${process.pid}-${Date.now()}`);
+    const hadPrevious = await fs.pathExists(exportPath);
+    if (hadPrevious) await fs.move(exportPath, previousPath);
+    try {
+        await fs.move(buildPath, exportPath);
+    } catch (err) {
+        if (hadPrevious) await fs.move(previousPath, exportPath).catch(() => {});
+        await fs.remove(buildPath).catch(() => {});
+        throw err;
+    }
+    if (hadPrevious) await fs.remove(previousPath).catch(() => {});
 
     return `/exports/${exportName}/index.html`;
 }
